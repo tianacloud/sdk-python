@@ -1,7 +1,7 @@
 # Tiana Python SDK
 
 Native asynchronous byte streams over Tiana v1 TLS/HTTP2 CONNECT. Requires
-Python 3.11 or later; uses Python TLS, asyncio, and hyper-h2.
+Python 3.11 or later; uses Python TLS, asyncio, hyper-h2 and websockets.
 
 ```sh
 python -m pip install .
@@ -71,7 +71,7 @@ bytes), and writes use at most 16 KiB per DATA frame. `read()` and
 adds `status`, `retry_after_ms`, and `retryable`; retryability requires one of
 the four frozen status/code pairs plus a valid 1..60000 ms hint.
 `TunnelError` marks established-session failure with an unknown application
-outcome. The SDK makes one CONNECT attempt per call and never replays bytes.
+outcome. The SDK never replays application bytes.
 These rules and exact frozen revisions are in [the shared contract](docs/common-contract.md).
 
 The stdin/stdout example sends opaque inner bytes and half-closes after input:
@@ -126,3 +126,19 @@ profile and fixed application allowlist are removed without compatibility aliase
 Gateway smoke scripts also require `TIANA_PROTOCOL` for their fixture's registered
 profile. Prior smoke results in docs/validation.md describe the original baseline,
 not a rerun of that external Gateway fixture for this change.
+
+## Native transport
+
+The client prefers direct TLS 1.3 and HTTP/2. Before CONNECT succeeds it can
+try one HTTP/1.1 WebSocket upgrade for missing h2 negotiation, an explicit
+HTTP/1.1 requirement or a 405/501 method rejection without Tiana headers.
+For a target HTTP/2 CONNECT 404, only a response ending on the headers with
+`server: envoy` and optionally `date` qualifies. Other fields, a body, or a 404
+from an outer proxy or application leave the error unchanged.
+Both TLS layers verify the Endpoint. Only the inner CONNECT carries credentials.
+Certificate, authentication, permission and generic network errors do not
+trigger this switch. Accepted streams and application data are never replayed.
+Inspect `tunnel.transport`.
+
+The test snapshot of `http/native-tunnel.json` is from Tiana contracts
+`v0.124.0-native-tunnel.1` (SHA-256 `1ada566a9526e4fb262008132523899783c114cf4b1ff4e6bdd3d0a88a6588c6`).

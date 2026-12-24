@@ -23,6 +23,20 @@ from ._protocol import SecretToken, endpoint_host, response_metadata, validate_p
 from .errors import ConnectError, TunnelError
 
 
+def _connect_blocked(fields, ended: bool) -> bool:
+    headers = dict(fields)
+    status = headers.get(b":status")
+    if status == b"404":
+        # Only :status, server and optionally date, with no body or trailers.
+        return (ended and headers.get(b"server") == b"envoy"
+                and len(fields) == (3 if b"date" in headers else 2))
+    return status in (b"405", b"501") and not any(key.startswith(b"tiana-") for key in headers)
+
+
+class _Blocked(ConnectError):
+    """Explicit protocol refusal before acceptance."""
+
+
 class Client:
     """An Endpoint-bound client. Use as an async context manager to release resources."""
 
@@ -54,14 +68,19 @@ class Client:
             raise ConnectError("INVALID_GATEWAY_ADDRESS", "configuration")
         if not use_system_roots and ca_file is None and ca_pem is None:
             raise ConnectError("MISSING_TRUST_ROOT", "configuration")
-        try:
+        def make_tls(protocol):
             context = (ssl.create_default_context() if use_system_roots
                        else ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
             if ca_file is not None or ca_pem is not None:
                 context.load_verify_locations(cafile=ca_file, cadata=ca_pem)
             context.minimum_version = ssl.TLSVersion.TLSv1_3
             context.maximum_version = ssl.TLSVersion.TLSv1_3
-            context.set_alpn_protocols(["h2"])
+            context.set_alpn_protocols([protocol])
+            return context
+
+        self._make_tls = make_tls
+        try:
+            context = make_tls("h2")
         except (OSError, ValueError, TypeError):
             raise ConnectError("INVALID_TRUST_ROOT", "configuration") from None
         self._tls = context
@@ -80,7 +99,18 @@ class Client:
             raise ConnectError("CLIENT_CLOSED", "configuration")
         if len(self._tunnels) >= self._max_tunnels:
             raise ConnectError("LOCAL_CONNECTION_LIMIT", "configuration")
-        tunnel = Tunnel(self, protocol)
+        request_id = "req-" + secrets.token_urlsafe(18)
+        try:
+            return await self._attempt(protocol, request_id, "h2")
+        except _Blocked:
+            if self._closed:
+                raise ConnectError("CLIENT_CLOSED", "configuration") from None
+        return await self._attempt(protocol, request_id, "wss")
+
+    async def _attempt(self, protocol, request_id, transport):
+        if len(self._tunnels) >= self._max_tunnels:
+            raise ConnectError("LOCAL_CONNECTION_LIMIT", "configuration")
+        tunnel = Tunnel(self, protocol, request_id, transport)
         self._tunnels.add(tunnel)
         tunnel._connect_task = asyncio.current_task()
         try:
@@ -123,10 +153,12 @@ class Tunnel:
     coroutine closes this tunnel and propagates CancelledError.
     """
 
-    def __init__(self, client: Client, protocol: str):
+    def __init__(self, client: Client, protocol: str, request_id: str, transport: str):
         self.endpoint = client.endpoint
         self.protocol = protocol
-        self.request_id = "req-" + secrets.token_urlsafe(18)
+        self.request_id = request_id
+        self.transport = transport
+        self._bridge = None
         self.auth_mode: str | None = None
         self._client = client
         self._reader: asyncio.StreamReader | None = None
@@ -155,13 +187,17 @@ class Tunnel:
         phase = "tcp"
         try:
             async with asyncio.timeout(self._client._connect_timeout):
-                self._reader, self._writer = await asyncio.open_connection(*self._client._address)
+                if self.transport == "wss":
+                    from ._wss import open_wss
+                    self._reader, self._writer, self._bridge = await open_wss(self._client)
+                else:
+                    self._reader, self._writer = await asyncio.open_connection(*self._client._address)
             phase = "tls"
             async with asyncio.timeout(self._client._connect_timeout):
                 await self._writer.start_tls(self._client._tls, server_hostname=self.endpoint)
             tls = self._writer.get_extra_info("ssl_object")
             if tls.version() != "TLSv1.3" or tls.selected_alpn_protocol() != "h2":
-                raise ConnectError("TLS_NEGOTIATION_FAILED", "tls")
+                raise _Blocked("TLS_NEGOTIATION_FAILED", "tls")
             phase = "response"
             self._h2.initiate_connection()
             headers = [
@@ -186,7 +222,9 @@ class Tunnel:
                 raise self._error
         except TimeoutError:
             raise ConnectError("TIMEOUT", phase, outcome_unknown=self._accepted) from None
-        except ssl.SSLError:
+        except ssl.SSLError as error:
+            if error.reason == "TLSV1_ALERT_NO_APPLICATION_PROTOCOL":
+                raise _Blocked("TLS_NEGOTIATION_FAILED", "tls") from None
             raise ConnectError("TLS_FAILED", "tls") from None
         except OSError:
             raise ConnectError("GATEWAY_UNREACHABLE" if phase == "tcp" else "CONNECTION_FAILED", phase) from None
@@ -219,6 +257,8 @@ class Tunnel:
                 for event in events:
                     if isinstance(event, ResponseReceived):
                         self._accepted |= (b":status", b"200") in event.headers
+                        if not self._accepted and _connect_blocked(event.headers, event.stream_ended is not None):
+                            raise _Blocked("CONNECT_UNSUPPORTED", "response")
                         self.auth_mode = response_metadata(event.headers, self.request_id)
                         self._response.set()
                     elif isinstance(event, DataReceived):
@@ -231,8 +271,13 @@ class Tunnel:
                     elif isinstance(event, StreamEnded):
                         self._remote_eof = True
                     elif isinstance(event, StreamReset):
+                        if not self._accepted and event.error_code == ErrorCodes.HTTP_1_1_REQUIRED:
+                            raise _Blocked("HTTP_1_1_REQUIRED", "http2")
                         raise self._transport_error("STREAM_RESET")
                     elif isinstance(event, ConnectionTerminated):
+                        if (not self._accepted and event.last_stream_id == 0
+                                and event.error_code == ErrorCodes.HTTP_1_1_REQUIRED):
+                            raise _Blocked("HTTP_1_1_REQUIRED", "http2")
                         raise self._transport_error("GOAWAY")
                     elif isinstance(event, (InformationalResponseReceived, TrailersReceived)):
                         raise self._transport_error("INVALID_RESPONSE")
@@ -396,6 +441,11 @@ class Tunnel:
                     await asyncio.shield(self._writer.wait_closed())
             except (TimeoutError, OSError):
                 self._writer.transport.abort()
+        if self._bridge is not None:
+            # A peer that stops reading can leave the pump blocked in send
+            # even after the TLS writer has closed its end of the socketpair.
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._bridge, timeout=1)
         self._client._tunnels.discard(self)
 
     async def aclose(self) -> None:

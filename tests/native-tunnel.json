@@ -1,0 +1,7 @@
+{
+  "path": "/v1/tunnel",
+  "subprotocol": "tiana-tunnel-v1",
+  "message_type": "binary",
+  "max_message_bytes": 32768,
+  "inner_alpn": "h2"
+}

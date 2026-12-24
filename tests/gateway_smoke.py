@@ -36,8 +36,8 @@ async def run(root: Path):
 
     for address, credential, code, status, retryable in [
         ("token_address", None, "AUTH_REQUIRED", 407, False),
-        ("token_address", "tia_" + "B" * 42 + "A", "ACCESS_DENIED", 407, False),
-        ("unavailable_address", None, "POLICY_UNAVAILABLE", 503, True),
+        ("token_address", "tia_0" + "B" * 42 + "A", "ACCESS_DENIED", 407, False),
+        ("POLICY_UNAVAILABLE", None, "POLICY_UNAVAILABLE", 503, True),
     ]:
         async with make_client(address, credential) as client:
             try:
